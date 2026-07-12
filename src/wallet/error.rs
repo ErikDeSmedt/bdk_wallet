@@ -131,6 +131,34 @@ impl From<LoadMismatch> for LoadError {
     }
 }
 
+/// Error type for [`Wallet::apply_changeset`](crate::Wallet::apply_changeset).
+#[derive(Debug, PartialEq)]
+pub enum ApplyChangeSetError {
+    /// The changeset does not belong to this wallet (network or descriptor mismatch).
+    Mismatch(LoadMismatch),
+    /// The changeset's chain data could not be connected to the wallet's chain.
+    MissingGenesis,
+}
+
+impl fmt::Display for ApplyChangeSetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApplyChangeSetError::Mismatch(e) => write!(f, "{e}"),
+            ApplyChangeSetError::MissingGenesis => {
+                write!(f, "changeset is missing the genesis block")
+            }
+        }
+    }
+}
+
+impl core::error::Error for ApplyChangeSetError {}
+
+impl From<LoadMismatch> for ApplyChangeSetError {
+    fn from(mismatch: LoadMismatch) -> Self {
+        Self::Mismatch(mismatch)
+    }
+}
+
 /// Errors returned by miniscript when updating inconsistent PSBTs
 #[derive(Debug, Clone)]
 pub enum MiniscriptPsbtError {

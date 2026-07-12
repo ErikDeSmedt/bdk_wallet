@@ -11,8 +11,8 @@ use bdk_wallet::signer::{SignOptions, SignerError, SignersContainer};
 use bdk_wallet::test_utils::*;
 use bdk_wallet::KeychainKind;
 use bdk_wallet::{
-    AddressInfo, Balance, FinalizeInputOutcome, IndexOutOfBoundsError, PersistedWallet, Update,
-    Wallet, WalletTx,
+    AddressInfo, ApplyChangeSetError, Balance, ChangeSet, FinalizeInputOutcome,
+    IndexOutOfBoundsError, LoadMismatch, PersistedWallet, Update, Wallet, WalletTx,
 };
 use bitcoin::constants::COINBASE_MATURITY;
 use bitcoin::hashes::Hash;
@@ -3329,5 +3329,73 @@ fn test_tx_ordering_untouched_preserves_insertion_ordering_bnb_success() {
             .collect::<Vec<_>>(),
         vec![outpoint_0, outpoint_1],
         "UTXOs should be ordered with required first, then selected"
+    );
+}
+
+#[test]
+fn test_apply_changeset_from_concurrent_wallet() {
+    use bdk_wallet::test_utils::ReceiveTo;
+
+    let (desc, change_desc) = get_test_wpkh_and_change_desc();
+
+    // Wallet A and Wallet B share the same persistence and start from an identical state.
+    let mut wallet_a = Wallet::create(desc, change_desc)
+        .network(Network::Regtest)
+        .create_wallet_no_persist()
+        .unwrap();
+    let genesis_changeset = wallet_a.take_staged().expect("wallet creation stages a changeset");
+    let mut wallet_b = Wallet::load()
+        .load_wallet_no_persist(genesis_changeset)
+        .unwrap()
+        .expect("wallet must exist");
+
+    // Wallet A concurrently reveals an address, receives funds and locks the resulting outpoint.
+    let addr = wallet_a.reveal_next_address(KeychainKind::External).address;
+    let outpoint = receive_output_to_address(
+        &mut wallet_a,
+        addr,
+        Amount::from_sat(50_000),
+        ReceiveTo::Mempool(0),
+    );
+    wallet_a.lock_outpoint(outpoint);
+
+    // Grab the changeset that another process would have committed.
+    let changeset = wallet_a.take_staged().expect("wallet A staged changes");
+
+    // Applying it brings wallet B up to date without staging anything for persistence, since the
+    // changeset is assumed to already be persisted.
+    wallet_b.apply_changeset(changeset).unwrap();
+
+    assert!(
+        wallet_b.staged().is_none(),
+        "apply_changeset must not stage the already-persisted changes"
+    );
+    assert_eq!(wallet_b.balance(), wallet_a.balance());
+    assert_eq!(
+        wallet_b.derivation_index(KeychainKind::External),
+        wallet_a.derivation_index(KeychainKind::External),
+    );
+    assert!(wallet_b.is_outpoint_locked(outpoint));
+    assert!(wallet_b.get_utxo(outpoint).is_some());
+}
+
+#[test]
+fn test_apply_changeset_rejects_network_mismatch() {
+    let (desc, change_desc) = get_test_wpkh_and_change_desc();
+    let mut wallet = Wallet::create(desc, change_desc)
+        .network(Network::Regtest)
+        .create_wallet_no_persist()
+        .unwrap();
+    let _ = wallet.take_staged();
+
+    let mut foreign = ChangeSet::default();
+    foreign.network = Some(Network::Testnet);
+
+    assert_eq!(
+        wallet.apply_changeset(foreign),
+        Err(ApplyChangeSetError::Mismatch(LoadMismatch::Network {
+            loaded: Network::Testnet,
+            expected: Network::Regtest,
+        })),
     );
 }

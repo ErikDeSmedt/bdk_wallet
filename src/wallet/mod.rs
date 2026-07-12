@@ -83,7 +83,7 @@ use crate::wallet::{
 // re-exports
 pub use bdk_chain::Balance;
 pub use changeset::ChangeSet;
-pub use error::{LoadError, LoadMismatch};
+pub use error::{ApplyChangeSetError, LoadError, LoadMismatch};
 pub use event::*;
 pub use params::*;
 pub use persisted::*;
@@ -2344,6 +2344,73 @@ impl Wallet {
         changeset.merge(index_changeset.into());
         changeset.merge(self.tx_graph.apply_update(update.tx_update).into());
         self.stage.merge(changeset);
+        Ok(())
+    }
+
+    /// Applies a [`ChangeSet`] to the wallet's in-memory state.
+    ///
+    /// This is useful when another process or application shares the same persistence and has
+    /// committed changes concurrently. After loading that externally-committed [`ChangeSet`], apply
+    /// it here to bring this in-memory `Wallet` up to date without reloading it from scratch.
+    ///
+    /// Unlike [`apply_update`], this method does **not** stage the changes for persistence, since
+    /// the `changeset` is assumed to already be persisted by whichever process produced it.
+    /// Applying a changeset therefore leaves the stage untouched (see [`Wallet::staged`]).
+    ///
+    /// The `descriptor`, `change_descriptor` and `network` fields of the `changeset` are only used
+    /// for validation: if present they must match this wallet, otherwise an error is returned and
+    /// no changes are applied. Incremental changesets typically leave these fields empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplyChangeSetError`] if the changeset belongs to a different wallet (network or
+    /// descriptor mismatch) or if its chain data is missing the genesis block.
+    ///
+    /// [`apply_update`]: Self::apply_update
+    pub fn apply_changeset(&mut self, changeset: ChangeSet) -> Result<(), ApplyChangeSetError> {
+        // Validate the immutable fields against this wallet before touching any state, so that a
+        // mismatched changeset is rejected without partially applying it.
+        if let Some(network) = changeset.network {
+            if network != self.network {
+                return Err(LoadMismatch::Network {
+                    loaded: network,
+                    expected: self.network,
+                }
+                .into());
+            }
+        }
+        for (keychain, descriptor) in [
+            (KeychainKind::External, &changeset.descriptor),
+            (KeychainKind::Internal, &changeset.change_descriptor),
+        ] {
+            if let Some(descriptor) = descriptor {
+                let expected = self.tx_graph.index.get_descriptor(keychain);
+                if expected.map(|d| d.descriptor_id()) != Some(descriptor.descriptor_id()) {
+                    return Err(LoadMismatch::Descriptor {
+                        keychain,
+                        loaded: Some(Box::new(descriptor.clone())),
+                        expected: expected.cloned().map(Box::new),
+                    }
+                    .into());
+                }
+            }
+        }
+
+        self.chain
+            .apply_changeset(&changeset.local_chain)
+            .map_err(|_| ApplyChangeSetError::MissingGenesis)?;
+        self.tx_graph.apply_changeset(indexed_tx_graph::ChangeSet {
+            tx_graph: changeset.tx_graph,
+            indexer: changeset.indexer,
+        });
+        for (outpoint, is_locked) in changeset.locked_outpoints.outpoints {
+            if is_locked {
+                self.locked_outpoints.insert(outpoint);
+            } else {
+                self.locked_outpoints.remove(&outpoint);
+            }
+        }
+
         Ok(())
     }
 
